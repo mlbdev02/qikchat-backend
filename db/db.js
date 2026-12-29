@@ -1,7 +1,7 @@
 import pg from "pg";
 import "../config/env.js";
 const { Pool } = pg;
-const connectionString = process.env.DATABASE_URL?.trim();
+const connectionString = process.env.DB_CONNECTION_STRING;
 
 export const pool = new Pool({
   ...(connectionString
