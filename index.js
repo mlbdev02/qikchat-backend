@@ -86,7 +86,7 @@ app.use('/admin-reports', express.static(path.resolve(__dirname, '../web_report_
 
 const socketAdapterReady = RegisterSocket(server);
 
-app.get('/health/ready', async (_req, res) => {
+app.get('/', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
     return res.status(200).json({ ok: true });
