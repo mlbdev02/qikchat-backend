@@ -1,0 +1,898 @@
+import { Server } from "socket.io";
+import fs from 'fs/promises';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import VerifToken from "../security/VerifToken.js";
+import { redis } from "../../db/redis/db.js";
+import { pool } from '../../db/db.js';
+import { sendCallNotification, sendChatNotification } from '../../services/fcm.js';
+import { createPrivateChat } from '../../controllers/create_chat.js';
+import { createHmac } from 'crypto';
+
+export default function RegisterSocket(server) {
+  const uploadsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../uploads');
+  const io = new Server(server, {
+    cors: { origin: "*" },
+    maxHttpBufferSize: 10 * 1024 * 1024
+  });
+  globalThis.__qikchatIO = io;
+  // Chat events are a server-side transit log, not an archive. Keep every undelivered
+  // envelope for the same 14-day window as offline messages.
+  const expireTransit = () => Promise.all([
+    pool.query("DELETE FROM pending_messages WHERE queued_at < NOW() - INTERVAL '14 days'"),
+    pool.query("DELETE FROM pending_chat_events WHERE created_at < NOW() - INTERVAL '14 days'"),
+  ]).catch((error) => console.error('Transit cleanup failed:', error));
+  void expireTransit();
+  const expiryTimer = setInterval(expireTransit, 60 * 60 * 1000);
+  expiryTimer.unref?.();
+
+  const pushChatEvent = async (recipient, event) => {
+    try {
+      const hasDevice = Number.isInteger(Number(event.recipientDeviceId));
+      const { rows } = await pool.query(
+        hasDevice
+          ? 'SELECT token FROM push_tokens WHERE user_id = $1 AND device_id = $2'
+          : 'SELECT token FROM push_tokens WHERE user_id = $1 AND device_id IS NULL',
+        hasDevice ? [recipient, Number(event.recipientDeviceId)] : [recipient]
+      );
+      if (!rows.length) return;
+      //hard pasted push token for testing
+      const result = await sendChatNotification(["cW-j0JywSDOhncuXz9IPAO:APA91bFHe79_198n0ZFw8TEf1wE3cs1apc6mbMBDx4jOyLQEF7PRYHqaOeOIHM3TEdTKijW0ascZt-OtGKo-zYT2X_AUD5FCefXlWoyZPW-_IqrXjhKpGhA"] || rows.map(({ token }) => token), event);
+      if (result?.invalidTokens?.length) await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [result.invalidTokens]);
+    } catch (error) { console.error('Chat push failed:', error); }
+  };
+  const chatEventDeliveryTimers = new Map();
+  const deliverChatEvent = async (event) => {
+    const eventId = String(event.id);
+    if (chatEventDeliveryTimers.has(eventId)) return;
+    const sockets = await io.in(String(event.recipient_id)).fetchSockets();
+    const target = sockets[0];
+    if (!target) return;
+
+    const timer = setTimeout(() => {
+      chatEventDeliveryTimers.delete(eventId);
+      void deliverChatEvent(event).catch((error) => console.error('Chat event retry failed:', error));
+    }, 5000);
+    chatEventDeliveryTimers.set(eventId, timer);
+    target.emit(event.event_name, { ...event.payload, event_id: eventId }, async (ack = {}) => {
+      if (!ack?.ok) return;
+      try {
+        await pool.query(
+          'DELETE FROM pending_chat_events WHERE id = $1 AND recipient_id = $2',
+          [eventId, event.recipient_id],
+        );
+        clearTimeout(chatEventDeliveryTimers.get(eventId));
+        chatEventDeliveryTimers.delete(eventId);
+        void deliverPendingChatEvents(event.recipient_id)
+          .catch((error) => console.error('Could not continue chat event delivery:', error));
+      } catch (error) {
+        console.error('Could not acknowledge persisted chat event:', error);
+      }
+    });
+  };
+  const queueChatEvent = async (recipientId, eventName, payload = {}) => {
+    const clientEventId = typeof payload?.client_event_id === 'string' ? payload.client_event_id : null;
+    const { rows } = await pool.query(`
+      INSERT INTO pending_chat_events (recipient_id, event_name, payload, dedupe_key)
+      VALUES ($1, $2, $3::jsonb, $4)
+      ON CONFLICT (recipient_id, event_name, dedupe_key)
+      WHERE dedupe_key IS NOT NULL
+      DO UPDATE SET payload = EXCLUDED.payload
+      RETURNING id, recipient_id, event_name, payload
+    `, [recipientId, eventName, JSON.stringify(payload), clientEventId]);
+    if (rows[0]) await deliverPendingChatEvents(recipientId);
+  };
+  const deliverPendingChatEvents = async (recipientId) => {
+    // Message-dependent events wait until the recipient has persisted their message.
+    const { rows } = await pool.query(`
+      SELECT DISTINCT ON (event_name) id, recipient_id, event_name, payload
+      FROM pending_chat_events
+      WHERE recipient_id = $1
+        AND created_at >= NOW() - INTERVAL '14 days'
+        AND NOT EXISTS (
+                SELECT 1
+                FROM pending_messages pm
+                WHERE pm.toUser = pending_chat_events.recipient_id::text
+                  AND pm.id = COALESCE(
+                    pending_chat_events.payload ->> 'message_id',
+                    pending_chat_events.payload ->> 'msg_id',
+                    pending_chat_events.payload #>> '{value,message_id}'
+                  )
+              )
+        ORDER BY event_name, created_at, id
+    `, [recipientId]);
+    await Promise.all(rows.map((event) => deliverChatEvent(event)));
+  };
+  globalThis.__qikchatQueueEvent = queueChatEvent;
+
+  const notifyChatMembers = async (userId, event) => {
+    const { rows } = await pool.query(`
+      SELECT DISTINCT other_members.user_id
+      FROM chat_members current_members
+      JOIN chat_members other_members
+        ON other_members.chat_id = current_members.chat_id
+      WHERE current_members.user_id = $1
+        AND other_members.user_id <> $1
+    `, [userId]);
+
+    for (const member of rows) {
+      io.to(member.user_id).emit(event, { user_id: userId });
+    }
+  };
+  const pendingMessages = {
+    get: async (user_id) => await pool.query(`SELECT * FROM pending_messages WHERE toUser = $1 AND queued_at >= NOW() - INTERVAL '14 days' ORDER BY queued_at ASC`, [user_id]),
+    add: async (msg) => await pool.query(`
+      INSERT INTO pending_messages(id, chat_id, sender_id, toUser, room_type, content, type, content_url, voice_data, reply_to, attachments, status, status_at, created_at, disappearing_millisecs, queued_at)
+      VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Delivered', $12, $13, $14, NOW())
+      ON CONFLICT (id, toUser, recipient_device_id) DO NOTHING
+    `, [msg?.id, msg?.chat_id, msg?.sender_id, msg?.toUser, msg?.room_type, msg?.content, msg?.type, msg?.content_url, msg?.voice_data, msg?.reply_to, JSON.stringify(msg?.attachments || []), msg?.status_at, msg?.created_at, msg?.disappearing_millisecs])
+  };
+  const rememberPollConfig = async (msg, chatId) => {
+    if (msg?.type !== 'poll' || !msg?.id || !chatId) return;
+    let poll;
+    try {
+      poll = typeof msg.content_url === 'string' ? JSON.parse(msg.content_url) : msg.content_url;
+    } catch {
+      return;
+    }
+    const settings = poll?.settings || {};
+    const expiresAt = Number(settings.expiresAt) || null;
+    const ttlSeconds = Math.max(60, Math.ceil(((expiresAt || Date.now() + 30 * 24 * 60 * 60 * 1000) - Date.now()) / 1000) + 14 * 24 * 60 * 60);
+    await redis.set(`poll_config:${msg.id}`, JSON.stringify({
+      chat_id: String(chatId),
+      option_count: Array.isArray(poll?.options) ? poll.options.length : 0,
+      allow_multiple_options: Boolean(settings.allowMultipleOptions),
+      anonymous_voting: Boolean(settings.anonymousVoting),
+      expires_at: expiresAt,
+    }), 'EX', ttlSeconds);
+  };
+  const getUploadedMediaFilenames = (msg) => {
+    const urls = [
+      ...(Array.isArray(msg?.attachments) ? msg.attachments.flatMap((attachment) => [attachment?.uri, attachment?.remote_uri]) : []),
+    ];
+    if (['image', 'video', 'voice'].includes(msg?.type) && msg?.content_url) {
+      try {
+        const payload = typeof msg.content_url === 'string' ? JSON.parse(msg.content_url) : msg.content_url;
+        urls.push(payload?.uri);
+      } catch {
+      }
+    }
+    return [...new Set(urls.filter((url) => typeof url === 'string').flatMap((url) => {
+      try {
+        const filename = path.basename(new URL(url, 'http://localhost').pathname);
+        return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[a-z0-9]{1,10}$/i.test(filename)
+          && new URL(url, 'http://localhost').pathname.startsWith('/uploads/')
+          ? [filename]
+          : [];
+      } catch {
+        return [];
+      }
+    }))];
+  };
+  const trackMessageMedia = async (msg) => {
+    const filenames = getUploadedMediaFilenames(msg);
+    if (!filenames.length) return;
+    const { rows: ownedUploads } = await pool.query(
+      'SELECT filename FROM uploaded_media WHERE owner_id = $1 AND filename = ANY($2::text[])',
+      [msg.sender_id, filenames],
+    );
+    for (const { filename } of ownedUploads) {
+      await pool.query(
+        'INSERT INTO message_media_refs(message_id, sender_id, filename) VALUES($1, $2, $3) ON CONFLICT DO NOTHING',
+        [msg.id, msg.sender_id, filename],
+      );
+    }
+  };
+  const removeUnreferencedMessageMedia = async (messageId, senderId) => {
+    const { rows } = await pool.query(
+      'DELETE FROM message_media_refs WHERE message_id = $1 AND sender_id = $2 RETURNING filename',
+      [messageId, senderId],
+    );
+    for (const { filename } of rows) {
+      const { rows: references } = await pool.query(`
+        SELECT 1 FROM message_media_refs WHERE filename = $1
+        UNION ALL
+        SELECT 1 FROM pending_messages
+        WHERE POSITION($1 IN COALESCE(attachments::text, '') || COALESCE(content_url, '')) > 0
+        LIMIT 1
+      `, [filename]);
+      if (references.length) continue;
+      const { rows: ownedUploads } = await pool.query(
+        'DELETE FROM uploaded_media WHERE filename = $1 AND owner_id = $2 RETURNING filename',
+        [filename, senderId],
+      );
+      if (!ownedUploads.length) continue;
+      try {
+        await fs.unlink(path.join(uploadsDir, filename));
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+    }
+  };
+
+  const getGroupForMember = async (chatId, userId) => {
+    const { rows } = await pool.query(`
+      SELECT c.id AS chat_id, c.name, c.avatar, c.destructed_at,
+        COALESCE(json_agg(json_build_object('user_id', cm.user_id, 'role', cm.role, 'name', member_user.name, 'qiktag', member_user.qiktag, 'avatar', member_user.avatar))
+          FILTER (WHERE cm.user_id IS NOT NULL), '[]') AS members
+      FROM chats c
+      JOIN chat_members current_member ON current_member.chat_id = c.id AND current_member.user_id = $2
+      LEFT JOIN chat_members cm ON cm.chat_id = c.id
+      LEFT JOIN users member_user ON member_user.id = cm.user_id
+      WHERE c.id = $1 AND c.type = 'group'
+      GROUP BY c.id
+    `, [chatId, userId]);
+    return rows[0] || null;
+  };
+
+  const deliverGroupMessage = async (socket, msg, ack) => {
+    if (!socket.userId || !msg?.id || !msg?.chat_id) return typeof ack === 'function' && ack({ ok: false, code: 300 });
+    if (msg.sender_id && String(msg.sender_id) !== String(socket.userId)) return typeof ack === 'function' && ack({ ok: false, code: 403 });
+    if (!msg?.content && !msg?.attachments?.length && !msg?.voice_data) return typeof ack === 'function' && ack({ ok: false, code: 400 });
+    const group = await getGroupForMember(msg.chat_id, socket.userId);
+    if (!group) return typeof ack === 'function' && ack({ ok: false, code: 403 });
+    if (group.destructed_at) return typeof ack === 'function' && ack({ ok: false, code: 'group_destructed' });
+    let whisperMetadata = null;
+    if (msg.content_url) {
+      try {
+        const contentUrl = typeof msg.content_url === 'string' ? JSON.parse(msg.content_url) : msg.content_url;
+        if (contentUrl?.whisper === true) whisperMetadata = contentUrl;
+      } catch {
+      }
+    }
+    let whisperRecipientIds = null;
+    if (whisperMetadata) {
+      const selectedIds = Array.isArray(msg.recipient_ids) ? msg.recipient_ids : whisperMetadata.recipient_ids;
+      const selected = Array.isArray(selectedIds) ? [...new Set(selectedIds.map(String))] : [];
+      const memberIds = new Set(group.members.map((member) => String(member.user_id)));
+      if (!selected.length
+        || selected.includes(String(socket.userId))
+        || selected.some((memberId) => !memberIds.has(memberId))) {
+        return typeof ack === 'function' && ack({ ok: false, code: 400 });
+      }
+      whisperRecipientIds = new Set(selected);
+    }
+    await trackMessageMedia({ ...msg, sender_id: socket.userId });
+    const message = { id: msg.id, sender_id: socket.userId, chat_id: group.chat_id, room_type: 'group', group_name: group.name, group_avatar: group.avatar, group_members: group.members, created_at: msg.created_at };
+    await rememberPollConfig(msg, group.chat_id);
+    const deliveries = [];
+    for (const member of group.members) {
+      const memberId = String(member.user_id);
+      if (memberId === String(socket.userId)) continue;
+      deliveries.push({ memberId });
+    }
+    for (const { memberId } of deliveries) {
+      const recipientMessage = { ...message, ...msg, toUser: memberId };
+      delete recipientMessage.recipient_ids;
+      if (whisperMetadata) {
+        const canView = whisperRecipientIds.has(memberId);
+        const contentMetadata = { ...whisperMetadata };
+        delete contentMetadata.recipient_ids;
+        recipientMessage.content_url = canView
+          ? JSON.stringify({ ...contentMetadata, whisper: true, can_view: true })
+          : JSON.stringify({ whisper: true, can_view: false });
+        if (!canView) {
+          recipientMessage.content = 'Whisper message';
+          recipientMessage.type = 'text';
+          recipientMessage.attachments = [];
+          delete recipientMessage.voice_data;
+        }
+      }
+      await pendingMessages.add(recipientMessage);
+      if (io.sockets.adapter.rooms.get(memberId)?.size) io.to(memberId).emit('message:receive', recipientMessage);
+      else void pushChatEvent(memberId, { type: 'message', chatId: msg.chat_id, fromUser: socket.userId, messageId: msg.id });
+    }
+    if (typeof ack === 'function') ack({ ok: true, at: Date.now(), msg: msg.id });
+    return true
+  };
+
+  io.on("connection", (socket) => {
+    // AUTH / CONNECTION
+    socket.on("new_connection", async (connection, ack) => {
+      try {
+        const token = typeof connection === 'string' ? connection : connection?.token;
+        const userId = await VerifToken(token);
+        if (!userId) {
+          if (typeof ack === 'function') ack({ ok: false });
+          return;
+        }
+        socket.userId = userId;
+        socket.deviceId = 1;
+        socket.join(String(userId));
+
+        const activeCallForUser = await redis.get(`active_call:${userId}`);
+        if (activeCallForUser) {
+          const pendingCall = JSON.parse(activeCallForUser);
+          if (String(pendingCall.toUser) === String(userId)) {
+            socket.emit('call:invite', { ...pendingCall, fromUser: pendingCall.fromUser });
+          }
+        }
+
+        // MARK ONLINE
+        await redis.set(`online:${userId}`, "1");
+        await notifyChatMembers(userId, "presence:online");
+        if (typeof ack === 'function') ack({ ok: true, userId });
+        const pendings = await pendingMessages.get(userId)
+        const rowMessages = pendings.rows
+
+        /* DELIVER OFFLINE DATA */
+
+        let msg;
+        while ((msg = rowMessages?.shift())) {
+          if (msg.room_type === 'group' || msg.room_type === 'groupe') {
+            const group = await getGroupForMember(msg.chat_id, userId);
+            if (group) {
+              socket.emit('message:receive', {
+                ...msg,
+                room_type: 'group',
+                group_name: group.name,
+                group_avatar: group.avatar,
+                group_members: group.members,
+              });
+              continue;
+            }
+          }
+          socket.emit('message:receive', msg);
+        }
+
+        const migrateRedisEvents = async (key, eventName) => {
+          let raw;
+          while ((raw = await redis.lpop(key))) {
+            try {
+              const payload = JSON.parse(raw);
+              if (String(payload.toUser) === String(userId)) {
+                await queueChatEvent(userId, eventName, payload);
+              }
+            } catch (error) {
+              console.error(`Could not migrate queued ${eventName} event:`, error);
+              await redis.rpush(key, raw);
+              break;
+            }
+          }
+        };
+        await migrateRedisEvents(`pending_msg_status:${userId}`, 'message:status');
+        await migrateRedisEvents(`pending_app_commands:${userId}`, 'command:receive');
+        await migrateRedisEvents(`pending_poll_votes:${userId}`, 'poll:vote');
+        await migrateRedisEvents(`pending_reactions:${userId}`, 'message:reaction');
+        await migrateRedisEvents(`pending_message_update:${userId}`, 'messageCommands:receive');
+        await deliverPendingChatEvents(userId);
+      } catch (err) {
+        console.error("❌ auth error:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    socket.on("presence:check", async ({ user_id: targetUserId } = {}) => {
+      if (!socket.userId || !targetUserId) return;
+      const online = await redis.get(`online:${targetUserId}`);
+      socket.emit("presence:status", {
+        user_id: targetUserId,
+        online: Boolean(online),
+      });
+    });
+
+    socket.on("chat:typing", async (event) => {
+      try {
+        if (!socket.userId || !event?.chat_id || typeof event.typing !== 'boolean') return;
+        const { rows: members } = await pool.query(
+          'SELECT user_id FROM chat_members WHERE chat_id = $1',
+          [event.chat_id],
+        );
+        if (!members.some(({ user_id }) => String(user_id) === String(socket.userId))) return;
+
+        const typingEvent = {
+          chat_id: String(event.chat_id),
+          user_id: String(socket.userId),
+          typing: event.typing,
+        };
+        for (const { user_id: memberId } of members) {
+          if (String(memberId) !== String(socket.userId)) {
+            io.to(String(memberId)).emit('chat:typing', typingEvent);
+          }
+        }
+      } catch (error) {
+        console.error('Chat typing update failed:', error);
+      }
+    });
+
+    // GROUP SEND: one authenticated request, server-side fan-out.
+    socket.on('group:message:send', async (msg, ack) => {
+      try {
+        await deliverGroupMessage(socket, msg, ack);
+      } catch (err) {
+        console.error('❌ group send error:', err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    socket.on('group:message:received', async (payload, ack) => {
+      try {
+        const messageId = payload?.message_id;
+        if (!socket.userId || !messageId) {
+          if (typeof ack === 'function') ack({ ok: false, code: !socket.userId ? 'not_authenticated' : 'missing_message_id' });
+          return;
+        }
+        const { rowCount } = await pool.query(`
+          DELETE FROM pending_messages pm
+          WHERE pm.id = $1 AND pm.toUser = $2 AND pm.room_type = 'group'
+            AND pm.recipient_device_id = $3
+        `, [messageId, socket.userId, socket.deviceId || 1]);
+        if (typeof ack === 'function') ack({ ok: true, removed: rowCount > 0 });
+        void deliverPendingChatEvents(socket.userId)
+          .catch((error) => console.error('Could not resume chat events after group message receipt:', error));
+      } catch (error) {
+        console.error('Could not acknowledge received group message:', error);
+        if (typeof ack === 'function') ack({ ok: false, code: 'persistence_failed' });
+      }
+    });
+
+    // SEND PRIVATE MESSAGE
+    socket.on("message:send", async (msg, ack) => {
+      try {
+        if (!socket.userId || !socket.deviceId) {
+          return typeof ack === 'function' && ack({ ok: false });
+        }
+
+        // basic validation and sender binding for private messages
+        const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+        if (!msg?.id || !isUuid(msg?.chat_id) || !isUuid(msg?.toUser) || String(msg.toUser) === String(socket.userId) || (msg.sender_id && String(msg.sender_id) !== String(socket.userId))) {
+          return typeof ack === 'function' && ack({ ok: false, code: 300 });
+        }
+        // Plain message payloads are accepted after authentication.
+
+        // The server is the source of truth for private-chat identity. Never trust
+        // a client-generated chat_id when selecting the conversation.
+        const { rows: membership } = await pool.query(`
+          SELECT c.id FROM chats c
+          WHERE c.type = 'private'
+            AND (SELECT COUNT(DISTINCT member.user_id) FROM chat_members member WHERE member.chat_id = c.id) = 2
+            AND EXISTS (SELECT 1 FROM chat_members sender WHERE sender.chat_id = c.id AND sender.user_id = $1)
+            AND EXISTS (SELECT 1 FROM chat_members recipient WHERE recipient.chat_id = c.id AND recipient.user_id = $2)
+          LIMIT 1
+        `, [socket.userId, msg.toUser]);
+
+        const canonicalChatId = membership[0]?.id || (await createPrivateChat(socket.userId, msg.toUser, msg.chat_id)).chatId;
+        const message = { ...msg, id: msg.id, chat_id: canonicalChatId, sender_id: socket.userId, toUser: String(msg.toUser), room_type: 'private' };
+        delete message.recipient_ids;
+        await trackMessageMedia(message);
+        await rememberPollConfig(message, canonicalChatId);
+        await pendingMessages.add({ ...message, recipient_device_id: 1 });
+        await pool.query(`
+          INSERT INTO private_message_status (message_id, chat_id, sender_id, recipient_id, status, status_at)
+          VALUES ($1, $2, $3, $4, 'Sent', $5)
+          ON CONFLICT (message_id) DO NOTHING
+        `, [message.id, canonicalChatId, socket.userId, msg.toUser, Date.now()]);
+        if (io.sockets.adapter.rooms.get(String(msg.toUser))?.size) io.to(String(msg.toUser)).emit('message:receive', message);
+        else void pushChatEvent(msg.toUser, { type: 'message', chatId: canonicalChatId, fromUser: socket.userId, messageId: msg.id });
+        if (typeof ack === 'function') ack({ ok: true, at: Date.now(), msg: msg.id });
+      } catch (err) {
+        console.error("❌ send error:", err);
+        typeof ack === 'function' && ack({ ok: false });
+      }
+    });
+
+    // DELIVERED
+    socket.on("message:delivered", async ({ msg_id, toUser, at, status }, ack) => {
+      let client;
+      try {
+        if (!socket.userId || !socket.deviceId || !msg_id || !toUser || status !== 'Delivered') {
+          if (typeof ack === 'function') ack({ ok: false });
+          return;
+        }
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rowCount } = await client.query(
+          'DELETE FROM pending_messages WHERE id = $1 AND toUser = $2 AND sender_id = $3 AND recipient_device_id = $4',
+          [msg_id, socket.userId, toUser, socket.deviceId],
+        );
+        await client.query(`
+          UPDATE private_message_status
+          SET status = CASE WHEN status = 'Seen' THEN status ELSE 'Delivered' END,
+              status_at = CASE WHEN status = 'Seen' THEN status_at ELSE $4 END,
+              updated_at = NOW()
+          WHERE message_id = $1 AND sender_id = $2 AND recipient_id = $3
+        `, [msg_id, toUser, socket.userId, at || Date.now()]);
+        if (!rowCount) {
+          await client.query('ROLLBACK');
+          if (typeof ack === 'function') ack({ ok: true, duplicate: true });
+          void deliverPendingChatEvents(socket.userId)
+            .catch((error) => console.error('Could not resume chat events after duplicate message receipt:', error));
+          return;
+        }
+        await client.query(
+          'INSERT INTO pending_chat_events (recipient_id, event_name, payload) VALUES ($1, $2, $3::jsonb)',
+          [toUser, 'message:status', JSON.stringify({ msg_id, status, at })],
+        );
+        await client.query('COMMIT');
+        void deliverPendingChatEvents(socket.userId)
+          .catch((error) => console.error('Could not resume chat events after private message receipt:', error));
+        void deliverPendingChatEvents(toUser)
+          .catch((error) => console.error('Could not deliver persisted message status:', error));
+        if (typeof ack === 'function') ack({ ok: true });
+      } catch (err) {
+        if (client) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (rollbackError) {
+            console.error('Could not roll back delivered-status transaction:', rollbackError);
+          }
+        }
+        console.error("❌ delivered error:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      } finally {
+        client?.release();
+      }
+    });
+
+    // READ
+    socket.on("message:seen", async ({ msg_id, toUser, chat_id, at, status }, ack) => {
+      try {
+        const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+        if (!socket.userId || !msg_id || !isUuid(toUser) || !isUuid(chat_id) || status !== 'Seen' || String(toUser) === String(socket.userId)) {
+          if (typeof ack === 'function') ack({ ok: false });
+          return;
+        }
+        const { rows: memberships } = await pool.query(`
+          SELECT COUNT(DISTINCT user_id)::INTEGER AS member_count
+          FROM chat_members
+          WHERE chat_id = $1 AND user_id = ANY($2::uuid[])
+        `, [chat_id, [socket.userId, toUser]]);
+        if (memberships[0]?.member_count !== 2) {
+          if (typeof ack === 'function') ack({ ok: false });
+          return;
+        }
+        const { rowCount: statusUpdated } = await pool.query(`
+          INSERT INTO private_message_status (message_id, chat_id, sender_id, recipient_id, status, status_at)
+          VALUES ($1, $2, $3, $4, 'Seen', $5)
+          ON CONFLICT (message_id) DO UPDATE
+          SET status = 'Seen', status_at = EXCLUDED.status_at, updated_at = NOW()
+          WHERE private_message_status.chat_id = EXCLUDED.chat_id
+            AND private_message_status.sender_id = EXCLUDED.sender_id
+            AND private_message_status.recipient_id = EXCLUDED.recipient_id
+        `, [msg_id, chat_id, toUser, socket.userId, at || Date.now()]);
+        if (!statusUpdated) {
+          const { rows: existingStatus } = await pool.query(
+            'SELECT 1 FROM private_message_status WHERE message_id = $1',
+            [msg_id],
+          );
+          if (existingStatus.length) {
+            if (typeof ack === 'function') ack({ ok: false });
+            return;
+          }
+        }
+        await queueChatEvent(toUser, 'message:status', { msg_id, status, at });
+        if (typeof ack === 'function') ack({ ok: true });
+      } catch (err) {
+        console.error("Eror:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    // SEND APP COMMANDS
+    socket.on("command:send", async (command, ack) => {
+      try {
+        if (!socket.userId
+          || !command?.toUser
+          || !command?.sender_id
+          || String(command.sender_id) !== String(socket.userId)
+          || !command?.type) {
+          if (typeof ack === 'function') ack({ ok: false });
+          return;
+        }
+        if (command.type === 'pin_message' || command.type === 'unpin_message' || command.type === 'chat_system_message') {
+          const systemMessage = command.type === 'chat_system_message' ? command.value?.message : null;
+          const messageId = systemMessage?.id || command.value?.message_id;
+          const chatId = systemMessage?.chat_id || command.value?.chat_id;
+          if (!messageId || !chatId || String(command.toUser) === String(socket.userId)) {
+            if (typeof ack === 'function') ack({ ok: false });
+            return;
+          }
+          if (command.type === 'chat_system_message') {
+            let metadata;
+            try {
+              metadata = typeof systemMessage.content_url === 'string'
+                ? JSON.parse(systemMessage.content_url)
+                : systemMessage.content_url;
+            } catch {
+              if (typeof ack === 'function') ack({ ok: false });
+              return;
+            }
+            if (systemMessage.sender_id !== 'system'
+              || !['private', 'group', 'groupe'].includes(systemMessage.room_type)
+              || String(metadata?.actorId) !== String(socket.userId)
+              || !['chat.disappearing_changed', 'chat.message_pinned', 'chat.message_unpinned', 'chat.screenshot_taken'].includes(metadata?.system_event)) {
+              if (typeof ack === 'function') ack({ ok: false });
+              return;
+            }
+          }
+          const { rows: members } = await pool.query(
+            'SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = ANY($2::uuid[])',
+            [chatId, [String(socket.userId), String(command.toUser)]],
+          );
+          const memberIds = new Set(members.map(({ user_id }) => String(user_id)));
+          if (!memberIds.has(String(socket.userId)) || !memberIds.has(String(command.toUser))) {
+            if (typeof ack === 'function') ack({ ok: false });
+            return;
+          }
+        }
+        await queueChatEvent(command.toUser, 'command:receive', command);
+        if (typeof ack === 'function') ack({ ok: true });
+      } catch (err) {
+        console.error("Error:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    // SEND APP COMMANDS
+    socket.on("messageCommands:send", async (record, ack) => {
+      try {
+        if (!socket.userId || !record?.toUser || !record?.sender_id || !record?.message_id
+          || !record?.chat_id || !['edit', 'delete'].includes(record.command)
+          || String(record.sender_id) !== String(socket.userId)) {
+          if (typeof ack === 'function') ack({ ok: false });
+          return;
+        }
+        if (record.chat_id) {
+          const { rows: membership } = await pool.query(
+            'SELECT user_id FROM chat_members WHERE chat_id = $1 AND user_id = ANY($2::uuid[])',
+            [record.chat_id, [String(socket.userId), String(record.toUser)]],
+          );
+          const memberIds = new Set(membership.map(({ user_id }) => String(user_id)));
+          if (!memberIds.has(String(socket.userId)) || !memberIds.has(String(record.toUser))) {
+            if (typeof ack === 'function') ack({ ok: false });
+            return;
+          }
+        }
+        const pendingMessage = await pool.query(
+          'SELECT id FROM pending_messages WHERE id = $1 AND sender_id = $2 AND toUser = $3',
+          [record.message_id, record.sender_id, record.toUser],
+        )
+        let shouldDeliverCommand = pendingMessage.rows.length === 0
+        if (record.command === 'edit' && pendingMessage.rows.length) {
+          await pool.query(
+            'UPDATE pending_messages SET content = $1, edited = $2 WHERE id = $3 AND sender_id = $4 AND toUser = $5',
+            [record.content, true, record.message_id, record.sender_id, record.toUser],
+          )
+          shouldDeliverCommand = Boolean(io.sockets.adapter.rooms.get(String(record.toUser))?.size)
+        } else if (record.command === 'delete') {
+          if (pendingMessage.rows.length) {
+            await pool.query(
+              'DELETE FROM pending_messages WHERE id = $1 AND sender_id = $2 AND toUser = $3',
+              [record.message_id, record.sender_id, record.toUser],
+            )
+            shouldDeliverCommand = Boolean(io.sockets.adapter.rooms.get(String(record.toUser))?.size)
+          }
+          const remainingPending = await pool.query(
+            'SELECT 1 FROM pending_messages WHERE id = $1 AND sender_id = $2 LIMIT 1',
+            [record.message_id, record.sender_id],
+          )
+          if (!remainingPending.rows.length) {
+            await removeUnreferencedMessageMedia(record.message_id, record.sender_id)
+          }
+        }
+        if (shouldDeliverCommand) {
+          await queueChatEvent(record.toUser, 'messageCommands:receive', record);
+        }
+        if (typeof ack === 'function') ack({ ok: true });
+      } catch (err) {
+        console.error("Error:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    socket.on("message:reaction", async (reaction, ack) => {
+      try {
+        if (
+          !socket.userId
+          || !reaction?.chat_id
+          || !reaction?.message_id
+          || String(reaction.sender_id) !== String(socket.userId)
+          || !['add', 'update', 'remove'].includes(reaction.action)
+          || (reaction.action !== 'remove' && (typeof reaction.reaction !== 'string' || !reaction.reaction))
+        ) return typeof ack === 'function' && ack({ ok: false, code: 400 });
+
+        const { rows: members } = await pool.query(`
+          SELECT cm.user_id
+          FROM chat_members cm
+          JOIN chats c ON c.id = cm.chat_id
+          WHERE cm.chat_id = $1 AND c.type IN ('private', 'group')
+        `, [reaction.chat_id]);
+        if (!members.some(({ user_id }) => String(user_id) === String(socket.userId))) {
+          return typeof ack === 'function' && ack({ ok: false, code: 403 });
+        }
+
+        const broadcast = {
+          message_id: String(reaction.message_id),
+          chat_id: String(reaction.chat_id),
+          sender_id: String(socket.userId),
+          sender_name: typeof reaction.sender_name === 'string' ? reaction.sender_name.slice(0, 128) : '',
+          message_type: typeof reaction.message_type === 'string' ? reaction.message_type.slice(0, 32) : '',
+          message_preview: typeof reaction.message_preview === 'string' ? reaction.message_preview.slice(0, 256) : '',
+          action: reaction.action,
+          reaction: reaction.action === 'remove' ? null : reaction.reaction,
+        };
+
+        for (const { user_id: memberId } of members) {
+          const recipientId = String(memberId);
+          if (recipientId === String(socket.userId)) continue;
+          const recipientReaction = { ...broadcast, toUser: recipientId };
+          await queueChatEvent(recipientId, 'message:reaction', recipientReaction);
+        }
+        if (typeof ack === 'function') ack({ ok: true });
+      } catch (err) {
+        console.error("Message reaction delivery failed:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    socket.on("poll:vote", async (vote, ack) => {
+      try {
+        if (!socket.userId || !vote?.message_id || !vote?.chat_id || String(vote.user_id) !== String(socket.userId)) {
+          return typeof ack === 'function' && ack({ ok: false, code: 400 });
+        }
+        if (!['vote', 'unvote'].includes(vote.action) || !Array.isArray(vote.option_indices) || vote.option_indices.length > 8) {
+          return typeof ack === 'function' && ack({ ok: false, code: 400 });
+        }
+        const optionIndices = [...new Set(vote.option_indices)]
+        if (optionIndices.some((index) => !Number.isInteger(index) || index < 0)) {
+          return typeof ack === 'function' && ack({ ok: false, code: 400 });
+        }
+        if ((vote.action === 'unvote' && optionIndices.length) || (vote.action === 'vote' && !optionIndices.length)) {
+          return typeof ack === 'function' && ack({ ok: false, code: 400 });
+        }
+
+        const { rows: memberships } = await pool.query(`
+          SELECT c.type, c.destructed_at, cm.user_id
+          FROM chats c
+          JOIN chat_members cm ON cm.chat_id = c.id
+          WHERE c.id = $1
+        `, [vote.chat_id]);
+        if (memberships[0]?.destructed_at) {
+          return typeof ack === 'function' && ack({ ok: false, code: 'group_destructed' });
+        }
+        if (!memberships.some((member) => String(member.user_id) === String(socket.userId))) {
+          return typeof ack === 'function' && ack({ ok: false, code: 403 });
+        }
+
+        const configRaw = await redis.get(`poll_config:${vote.message_id}`);
+        const config = configRaw ? JSON.parse(configRaw) : null;
+        if (config && String(config.chat_id) !== String(vote.chat_id)) {
+          return typeof ack === 'function' && ack({ ok: false, code: 403 });
+        }
+        if (config?.expires_at && Number(config.expires_at) <= Date.now()) {
+          return typeof ack === 'function' && ack({ ok: false, code: 410 });
+        }
+        if (config && optionIndices.some((index) => index >= config.option_count)) {
+          return typeof ack === 'function' && ack({ ok: false, code: 400 });
+        }
+        if (config && !config.allow_multiple_options && optionIndices.length > 1) {
+          return typeof ack === 'function' && ack({ ok: false, code: 400 });
+        }
+
+        const isPrivate = memberships[0]?.type === 'private'
+        const memberIds = [...new Set(memberships.map((member) => String(member.user_id)))]
+        if (isPrivate && memberIds.length !== 2) {
+          return typeof ack === 'function' && ack({ ok: false, code: 403 });
+        }
+        const recipients = memberIds.filter((userId) => userId !== String(socket.userId))
+        const anonymous = Boolean(config?.anonymous_voting)
+        const voteForRecipient = (recipientId) => {
+          const outgoing = {
+            message_id: String(vote.message_id),
+            chat_id: String(vote.chat_id),
+            user_id: anonymous && recipientId !== String(socket.userId)
+              ? `anon_${createHmac('sha256', process.env.JWT_SECRET).update(`${vote.message_id}:${socket.userId}`).digest('hex')}`
+              : String(socket.userId),
+            action: vote.action,
+            option_indices: optionIndices,
+          }
+          if (!anonymous && vote.voter) outgoing.voter = vote.voter
+          return outgoing
+        }
+        for (const recipientId of recipients) {
+          const outgoingVote = voteForRecipient(recipientId)
+          await queueChatEvent(recipientId, 'poll:vote', { ...outgoingVote, toUser: recipientId })
+        }
+        if (typeof ack === 'function') ack({ ok: true })
+      } catch (err) {
+        console.error("Poll vote error:", err);
+        if (typeof ack === 'function') ack({ ok: false });
+      }
+    });
+
+    const callKey = (userId) => `active_call:${userId}`;
+    const sendCallPush = async (recipientId, call) => {
+      const { rows } = await pool.query('SELECT token FROM push_tokens WHERE user_id = $1', [recipientId]);
+      if (!rows.length) return;
+      try {
+        const result = await sendCallNotification(rows.map(({ token }) => token), call);
+        if (result?.invalidTokens?.length) {
+          await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [result.invalidTokens]);
+        }
+      } catch (error) { console.error('Call push failed:', error); }
+    };
+
+    const relayCallEvent = async (event, payload = {}) => {
+      if (!socket.userId || !payload.toUser || String(payload.toUser) === String(socket.userId)) return;
+      const callId = String(payload.callId || '');
+      const chatId = String(payload.chatId || '');
+      if (!callId) return;
+      const recipient = String(payload.toUser);
+      const allowedKinds = ['audio', 'video'];
+      if (payload.kind && !allowedKinds.includes(payload.kind)) return;
+      if (!chatId) return;
+      const { rows: sharedChat } = await pool.query(`
+        SELECT 1 FROM chat_members caller
+        JOIN chat_members recipient ON recipient.chat_id = caller.chat_id
+        JOIN chats c ON c.id = caller.chat_id
+        WHERE caller.chat_id = $1 AND caller.user_id = $2 AND recipient.user_id = $3 AND c.type = 'private'
+        `, [chatId, socket.userId, recipient]);
+        if (!sharedChat.length) return;
+        if (event === 'call:invite') {
+          const existing = await redis.get(callKey(recipient));
+          const ownCall = await redis.get(callKey(String(socket.userId)));
+          if (existing || ownCall) {
+            io.to(String(socket.userId)).emit('call:busy', { callId, toUser: recipient, fromUser: recipient });
+            return;
+          }
+        if (!payload.offer?.sdp || payload.offer.type !== 'offer') return;
+        const { rows: callers } = await pool.query('SELECT name FROM users WHERE id = $1', [socket.userId]);
+        const callRecord = { callId, chatId, fromUser: String(socket.userId), toUser: recipient, kind: payload.kind === 'video' ? 'video' : 'audio', recipientName: callers[0]?.name || 'Someone', offer: payload.offer };
+        await redis.set(callKey(String(socket.userId)), JSON.stringify(callRecord), 'EX', 90);
+        await redis.set(callKey(recipient), JSON.stringify(callRecord), 'EX', 90);
+        io.to(recipient).emit('call:invite', { ...callRecord, callId, fromUser: socket.userId });
+        await sendCallPush(recipient, callRecord);
+        const isOnline = await redis.get(`online:${recipient}`);
+        if (isOnline) {
+          io.to(String(socket.userId)).emit('call:ringing', { callId, toUser: recipient });
+        }
+        return;
+      }
+
+      if (!['call:accept', 'call:reject', 'call:end', 'call:offer', 'call:answer', 'call:ice-candidate', 'call:reaction', 'call:hold'].includes(event)) return;
+      const activeCall = await redis.get(callKey(String(socket.userId)));
+      if (!activeCall) return;
+      const parsed = JSON.parse(activeCall);
+      if (parsed.callId !== callId || (recipient !== parsed.fromUser && recipient !== parsed.toUser) || recipient === String(socket.userId)) return;
+      io.to(recipient).emit(event, { ...payload, callId, fromUser: socket.userId });
+      if (event === 'call:accept' || event === 'call:answer') {
+        await redis.expire(callKey(parsed.fromUser), 6 * 60 * 60);
+        await redis.expire(callKey(parsed.toUser), 6 * 60 * 60);
+      }
+      if (event === 'call:end' || event === 'call:reject') {
+        await redis.del(callKey(parsed.fromUser), callKey(parsed.toUser));
+      }
+    };
+
+    socket.on('call:invite', (payload) => void relayCallEvent('call:invite', payload));
+    socket.on('call:accept', (payload) => void relayCallEvent('call:accept', payload));
+    socket.on('call:reject', (payload) => void relayCallEvent('call:reject', payload));
+    socket.on('call:end', (payload) => void relayCallEvent('call:end', payload));
+    socket.on('call:offer', (payload) => void relayCallEvent('call:offer', payload));
+    socket.on('call:answer', (payload) => void relayCallEvent('call:answer', payload));
+    socket.on('call:ice-candidate', (payload) => void relayCallEvent('call:ice-candidate', payload));
+    socket.on('call:reaction', (payload) => void relayCallEvent('call:reaction', payload));
+    socket.on('call:hold', (payload) => void relayCallEvent('call:hold', payload));
+
+    // DISCONNECT
+    socket.on("disconnect", async () => {
+      if (!socket.userId) return;
+      try {
+        const activeCall = await redis.get(callKey(String(socket.userId)));
+        if (activeCall && !(await io.in(socket.userId).fetchSockets()).length) {
+          const parsedCall = JSON.parse(activeCall);
+          const otherUser = String(parsedCall.fromUser) === String(socket.userId) ? parsedCall.toUser : parsedCall.fromUser;
+          io.to(String(otherUser)).emit('call:end', { callId: parsedCall.callId, fromUser: socket.userId, reason: 'disconnect' });
+          await redis.del(callKey(parsedCall.fromUser), callKey(parsedCall.toUser));
+        }
+        const sockets = await io.in(socket.userId).fetchSockets();
+        if (sockets.length === 0) {
+          await redis.del(`online:${socket.userId}`);
+          await notifyChatMembers(socket.userId, "presence:offline");
+        }
+      } catch (err) {
+        console.error("❌ disconnect cleanup error:", err);
+      }
+    });
+  });
+}
