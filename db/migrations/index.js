@@ -28,9 +28,9 @@ import { up as bubblePostExpiry } from './202612240027_bubble_post_expiry.js';
 import { up as userFriends } from './202612250028_user_friends.js';
 import { up as pushReliability } from './202612260029_push_reliability.js';
 
-// Keep this list ordered by version. Each migration is applied once and recorded
-// in schema_migrations in the same transaction as its schema changes.
-export const migrations = [
+// These are the pre-deployment schema steps, kept in order so the baseline can
+// build a fresh database and still skip steps already applied to local databases.
+const preDeploymentSteps = [
   {
     version: '202611230001',
     name: 'initial_schema',
@@ -175,6 +175,27 @@ export const migrations = [
     version: '202612260029',
     name: 'push_reliability',
     up: pushReliability,
+  },
+];
+
+async function applyPreDeploymentBaseline(client) {
+  const { rows } = await client.query('SELECT version FROM schema_migrations');
+  const appliedVersions = new Set(rows.map(({ version }) => String(version)));
+
+  for (const step of preDeploymentSteps) {
+    if (appliedVersions.has(step.version)) continue;
+    await step.up(client);
+    appliedVersions.add(step.version);
+  }
+}
+
+// Render's new production database records this whole pre-launch schema as one
+// baseline. Future schema changes should be added as new entries after it.
+export const migrations = [
+  {
+    version: '202612260030',
+    name: 'pre_deployment_baseline',
+    up: applyPreDeploymentBaseline,
   },
 ];
 
