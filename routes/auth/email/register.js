@@ -49,7 +49,6 @@ router.post('/api/verification/send/email', verificationRateLimit, async (req, r
       [email, code, expiresAt],
     )
     try {
-      console.log(email, code)
       await sendVerificationCode(email, code)
     } catch (mailError) {
       console.error(mailError)
