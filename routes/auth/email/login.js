@@ -7,6 +7,7 @@ import { authRateLimit } from '../../../middleware/rateLimit.js'
 const router = Router();
 
 router.post('/api/auth/login', authRateLimit, async (req, res) => {
+  console.log('LOGIN ROUTE...')
   try {
     const identifier = String(req.body?.email ?? req.body?.username ?? '').trim();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
