@@ -374,9 +374,13 @@ export async function sendNativeCallEndedNotification(targets, callEnded) {
 
 export async function sendBubbleActivityNotification(targets, activity) {
   const bubbleName = activity.bubbleName || 'Bubble'
+  const activityCount = Math.max(1, Number(activity.activityCount) || 1)
+  const activityCopy = activityCount === 1
+    ? 'You have 1 new activity'
+    : `You have ${activityCount} new activities`
   return sendNotification(targets, {
     title: bubbleName,
-    body: `You have new activities in ${bubbleName}.`,
+    body: `${activityCopy} in ${bubbleName}.`,
     data: {
       type: 'bubble_activity',
       notificationId: activity.notificationId,

@@ -19,7 +19,7 @@ async function claimPushJobs() {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(`
-      SELECT id, notification_id, recipient_id, post_id, bubble_id, bubble_name, author_name, attempts, pending_tokens
+      SELECT id, notification_id, recipient_id, post_id, bubble_id, bubble_name, author_name, activity_count, attempts, pending_tokens
       FROM bubble_push_jobs
       WHERE sent_at IS NULL AND dead_at IS NULL
         AND available_at <= NOW()
@@ -75,6 +75,204 @@ async function claimUserNotificationPushJobs() {
   }
 }
 
+async function processBubbleActivityDigestJob() {
+  const client = await pool.connect();
+  let job = null;
+  let realtimeRecipientIds = [];
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(`
+      SELECT bubble_id, latest_post_id, window_started_at, activity_count, attempts
+      FROM bubble_activity_digest_jobs
+      WHERE available_at <= NOW()
+      ORDER BY available_at, created_at
+      LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    `);
+    job = rows[0] || null;
+    if (!job) {
+      await client.query('COMMIT');
+      return;
+    }
+
+    const { rows: bubbleRows } = await client.query(`
+      SELECT bubble.name AS bubble_name, latest_post.id AS latest_post_id
+      FROM bubbles bubble
+      JOIN LATERAL (
+        SELECT post.id
+        FROM bubble_posts post
+        WHERE post.bubble_id = bubble.id
+          AND post.notifications_on = true
+          AND post.deleted_at IS NULL
+          AND post.expires_at > NOW()
+          AND post.created_at >= $2
+        ORDER BY post.created_at DESC, post.id DESC
+        LIMIT 1
+      ) latest_post ON true
+      WHERE bubble.id = $1 AND bubble.expires_at > NOW()
+    `, [job.bubble_id, job.window_started_at]);
+
+    if (!bubbleRows.length) {
+      await client.query('DELETE FROM bubble_activity_digest_jobs WHERE bubble_id = $1', [job.bubble_id]);
+      await client.query('COMMIT');
+      return;
+    }
+
+    const bubble = bubbleRows[0];
+    await client.query(`
+      WITH author_post_counts AS MATERIALIZED (
+        SELECT post.author_id, COUNT(*)::int AS activity_count
+        FROM bubble_posts post
+        WHERE post.bubble_id = $1
+          AND post.notifications_on = true
+          AND post.deleted_at IS NULL
+          AND post.expires_at > NOW()
+          AND post.created_at >= $2
+        GROUP BY post.author_id
+      ),
+      total_activity AS (
+        SELECT COALESCE(SUM(activity_count), 0)::int AS activity_count
+        FROM author_post_counts
+      ),
+      blocked_pairs AS (
+        SELECT blocked.user_id AS recipient_id, blocked.blocked_user_id AS author_id
+        FROM blocked_users blocked
+        UNION
+        SELECT blocked.blocked_user_id AS recipient_id, blocked.user_id AS author_id
+        FROM blocked_users blocked
+      ),
+      blocked_post_counts AS (
+        SELECT blocked.recipient_id, SUM(author_posts.activity_count)::int AS activity_count
+        FROM blocked_pairs blocked
+        JOIN author_post_counts author_posts ON author_posts.author_id = blocked.author_id
+        GROUP BY blocked.recipient_id
+      ),
+      recipient_activity AS (
+        SELECT member.user_id AS recipient_id,
+               (total.activity_count
+                 - COALESCE(own_posts.activity_count, 0)
+                 - COALESCE(blocked_posts.activity_count, 0))::int AS activity_count
+        FROM bubble_members member
+        JOIN users recipient ON recipient.id = member.user_id AND recipient.acc_status = 'active'
+        CROSS JOIN total_activity total
+        LEFT JOIN author_post_counts own_posts ON own_posts.author_id = member.user_id
+        LEFT JOIN blocked_post_counts blocked_posts ON blocked_posts.recipient_id = member.user_id
+        WHERE member.bubble_id = $1
+          AND member.notifications_muted = false
+          AND member.bubble_muted = false
+      ),
+      eligible_recipients AS (
+        SELECT recipient_id, activity_count
+        FROM recipient_activity
+        WHERE activity_count > 0
+      ),
+      notification_rows AS (
+        INSERT INTO user_notifications
+          (recipient_id, type, actor_id, bubble_id, post_id, title, body, activity_count)
+        SELECT eligible.recipient_id,
+               'bubble_activity',
+               NULL,
+               $1,
+               NULL,
+               $3,
+               CASE WHEN eligible.activity_count = 1
+                 THEN 'You have 1 new activity in ' || $3 || '.'
+                 ELSE 'You have ' || eligible.activity_count::text || ' new activities in ' || $3 || '.'
+               END,
+               eligible.activity_count
+        FROM eligible_recipients eligible
+        ON CONFLICT (recipient_id, bubble_id) WHERE type = 'bubble_activity' AND bubble_id IS NOT NULL DO UPDATE
+        SET actor_id = NULL,
+            post_id = NULL,
+            title = EXCLUDED.title,
+            activity_count = CASE
+              WHEN user_notifications.read_at IS NULL
+                THEN user_notifications.activity_count + EXCLUDED.activity_count
+              ELSE EXCLUDED.activity_count
+            END,
+            body = CASE
+              WHEN (CASE
+                WHEN user_notifications.read_at IS NULL
+                  THEN user_notifications.activity_count + EXCLUDED.activity_count
+                ELSE EXCLUDED.activity_count
+              END) = 1
+                THEN 'You have 1 new activity in ' || $3 || '.'
+              ELSE 'You have ' || (CASE
+                WHEN user_notifications.read_at IS NULL
+                  THEN user_notifications.activity_count + EXCLUDED.activity_count
+                ELSE EXCLUDED.activity_count
+              END)::text || ' new activities in ' || $3 || '.'
+            END,
+            created_at = NOW(),
+            read_at = NULL
+        RETURNING id, recipient_id
+      )
+      INSERT INTO bubble_push_jobs
+        (notification_id, recipient_id, bubble_id, post_id, bubble_name, author_name, activity_count)
+      SELECT notification.id,
+             notification.recipient_id,
+             $1,
+             $4,
+             $3,
+             '',
+             eligible.activity_count
+      FROM notification_rows notification
+      JOIN eligible_recipients eligible ON eligible.recipient_id = notification.recipient_id
+      ON CONFLICT (recipient_id, post_id) DO UPDATE
+      SET notification_id = EXCLUDED.notification_id,
+          activity_count = EXCLUDED.activity_count,
+          bubble_name = EXCLUDED.bubble_name,
+          author_name = EXCLUDED.author_name,
+          attempts = 0,
+          available_at = NOW(),
+          locked_at = NULL,
+          sent_at = NULL,
+          dead_at = NULL,
+          last_error = NULL
+    `, [job.bubble_id, job.window_started_at, bubble.bubble_name, bubble.latest_post_id]);
+
+    const { rows: realtimeRecipients } = await client.query(`
+      SELECT DISTINCT notification.recipient_id
+      FROM user_notifications notification
+      JOIN chat_devices device ON device.user_id = notification.recipient_id
+      WHERE notification.type = 'bubble_activity'
+        AND notification.bubble_id = $1
+        AND notification.read_at IS NULL
+        AND notification.created_at = transaction_timestamp()
+        AND device.is_foreground = true
+        AND device.foreground_updated_at >= NOW() - INTERVAL '90 seconds'
+    `, [job.bubble_id]);
+    realtimeRecipientIds = realtimeRecipients.map(({ recipient_id }) => String(recipient_id));
+
+    await client.query('DELETE FROM bubble_activity_digest_jobs WHERE bubble_id = $1', [job.bubble_id]);
+    await client.query('COMMIT');
+    const io = globalThis.__qikchatIO;
+    if (io) {
+      for (const recipientId of realtimeRecipientIds) {
+        io.to(recipientId).emit('bubble:notifications:changed');
+      }
+    }
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (job) {
+      const attempts = Number(job.attempts || 0) + 1;
+      const delaySeconds = Math.min(5 * (2 ** Math.min(attempts, 10)), 3600);
+      await pool.query(`
+        UPDATE bubble_activity_digest_jobs
+        SET attempts = $2,
+            available_at = NOW() + ($3::int * INTERVAL '1 second'),
+            last_error = LEFT($4, 1000)
+        WHERE bubble_id = $1
+      `, [job.bubble_id, attempts, delaySeconds, String(error?.message || error)]).catch((updateError) => {
+        console.error('[bubble activity digest retry scheduling failed]', updateError?.message || updateError);
+      });
+    }
+    console.error('[bubble activity digest failed]', error?.message || error);
+  } finally {
+    client.release();
+  }
+}
+
 async function processPushJob(job) {
   try {
     const { rows: activeJobs } = await pool.query(`
@@ -115,6 +313,7 @@ async function processPushJob(job) {
       replyId: job.reply_id,
       bubbleName: job.bubble_name,
       authorName: job.author_name,
+      activityCount: job.activity_count,
     });
     if (result?.invalidTokens?.length) {
       await pool.query('DELETE FROM push_tokens WHERE token = ANY($1::text[])', [result.invalidTokens]);
@@ -277,6 +476,7 @@ export async function processBubblePushJobs() {
   if (pushWorkerRunning) return;
   pushWorkerRunning = true;
   try {
+    await processBubbleActivityDigestJob();
     await processPushDeliveryJobs();
     const [jobs, userNotificationJobs] = await Promise.all([
       claimPushJobs(),

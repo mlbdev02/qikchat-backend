@@ -323,7 +323,7 @@ const notifyMentionedBubbleMembers = async (client, { text, authorId, bubbleId, 
       (recipient_id, type, actor_id, bubble_id, post_id, reply_id, title, body)
     SELECT recipient_id, 'bubble_mention', $2, $3, $4, $7, $5, $6
     FROM unnest($1::uuid[]) AS mention(recipient_id)
-    ON CONFLICT DO UPDATE SET
+    ON CONFLICT (recipient_id, type, post_id) WHERE type <> 'bubble_comment' DO UPDATE SET
       actor_id = EXCLUDED.actor_id,
       bubble_id = EXCLUDED.bubble_id,
       reply_id = EXCLUDED.reply_id,
@@ -388,11 +388,14 @@ const notifyCommentParticipants = async (client, {
   for (const recipientId of recipients) {
     const isReply = recipientId !== String(postAuthorId) && recipientId === String(parentAuthorId || '');
     const body = isReply ? 'replied to your comment.' : 'commented on your post.';
+    const commentConflictTarget = replyId
+      ? 'ON CONFLICT (recipient_id, type, reply_id) WHERE type = \'bubble_comment\' AND reply_id IS NOT NULL'
+      : 'ON CONFLICT (recipient_id, type, post_id) WHERE type = \'bubble_comment\' AND reply_id IS NULL'
     const { rows: inserted } = await client.query(`
       INSERT INTO user_notifications
         (recipient_id, type, actor_id, bubble_id, post_id, reply_id, title, body)
       VALUES ($1, 'bubble_comment', $2, $3, $4, $5, $6, $7)
-      ON CONFLICT DO UPDATE SET
+      ${commentConflictTarget} DO UPDATE SET
         actor_id = EXCLUDED.actor_id,
         bubble_id = EXCLUDED.bubble_id,
         reply_id = EXCLUDED.reply_id,
@@ -1271,7 +1274,7 @@ router.post('/api/bubbles/:bubbleId/reports/:reportId/warn', VerifToken, async (
     await client.query(`
       INSERT INTO user_notifications (recipient_id, type, actor_id, bubble_id, post_id, title, body)
       VALUES ($1, 'bubble_warning', $2, $3, $4, 'Bubble moderation warning', $5)
-      ON CONFLICT DO UPDATE
+      ON CONFLICT (recipient_id, type, post_id) WHERE type <> 'bubble_comment' DO UPDATE
       SET actor_id = EXCLUDED.actor_id, bubble_id = EXCLUDED.bubble_id,
           title = EXCLUDED.title, body = EXCLUDED.body, created_at = NOW(), read_at = NULL
     `, [
@@ -1807,61 +1810,13 @@ router.post('/api/posts', VerifToken, async (req, res) => {
       }
 
       if (req.body?.notifications_on !== false) {
-        const [{ rows: recipientRows }, { rows: activityRows }] = await Promise.all([
-          client.query(`
-            SELECT DISTINCT bm.user_id AS recipient_id
-            FROM bubble_members bm
-            JOIN users recipient ON recipient.id = bm.user_id AND recipient.acc_status = 'active'
-            WHERE bm.bubble_id = $1 AND bm.user_id <> $2
-              AND bm.notifications_muted = false AND bm.bubble_muted = false
-              AND NOT EXISTS (
-                SELECT 1 FROM blocked_users bu
-                WHERE (bu.user_id = bm.user_id AND bu.blocked_user_id = $2)
-                   OR (bu.user_id = $2 AND bu.blocked_user_id = bm.user_id)
-              )
-          `, [bubbleId, userId]),
-          client.query(`
-            SELECT b.name AS bubble_name, u.name AS author_name
-            FROM bubbles b JOIN users u ON u.id = $2
-            WHERE b.id = $1
-          `, [bubbleId, userId]),
-        ]);
-        if (recipientRows.length && activityRows[0]) {
-          const recipients = [...new Set(recipientRows.map(({ recipient_id }) => String(recipient_id)))];
-          const bubbleName = activityRows[0].bubble_name;
-          const authorName = activityRows[0].author_name;
-          await client.query(`
-            WITH notification_rows AS (
-              INSERT INTO user_notifications
-              (recipient_id, type, actor_id, bubble_id, post_id, title, body)
-              SELECT recipient_id, 'bubble_activity', $2, $3, $4, $5, $6
-              FROM unnest($1::uuid[]) AS recipient_id
-              ON CONFLICT DO UPDATE
-              SET actor_id = EXCLUDED.actor_id,
-                  bubble_id = EXCLUDED.bubble_id,
-                  title = EXCLUDED.title,
-                  body = EXCLUDED.body,
-                  created_at = NOW(),
-                  read_at = NULL
-              RETURNING id, recipient_id
-            )
-            INSERT INTO bubble_push_jobs
-              (notification_id, recipient_id, bubble_id, post_id, bubble_name, author_name)
-            SELECT id, recipient_id, $3, $4, $7, $8
-            FROM notification_rows
-            ON CONFLICT (recipient_id, post_id) DO UPDATE
-            SET notification_id = EXCLUDED.notification_id
-          `, [
-            recipients,
-            userId,
-            bubbleId,
-            createdPost.id,
-            bubbleName,
-            `${authorName} shared a new activity.`,
-            bubbleName,
-            authorName,
-          ]);
-        }
+        await client.query(`
+          INSERT INTO bubble_activity_digest_jobs (bubble_id, latest_post_id)
+          VALUES ($1, $2)
+          ON CONFLICT (bubble_id) DO UPDATE
+          SET latest_post_id = EXCLUDED.latest_post_id,
+              activity_count = bubble_activity_digest_jobs.activity_count + 1
+        `, [bubbleId, createdPost.id]);
       }
       const mentionText = [caption, pollData?.question].filter(Boolean).join('\n');
       if (extractMentionHandles(mentionText).length) {
@@ -2874,7 +2829,7 @@ router.post('/api/posts/:postId/reactions', VerifToken, async (req, res) => {
             INSERT INTO user_notifications
               (recipient_id, type, actor_id, bubble_id, post_id, title, body)
             VALUES ($1, 'bubble_like', $2, $3, $4, $5, $6)
-            ON CONFLICT DO UPDATE SET
+            ON CONFLICT (recipient_id, type, post_id) WHERE type <> 'bubble_comment' DO UPDATE SET
               actor_id = EXCLUDED.actor_id,
               title = EXCLUDED.title,
               body = EXCLUDED.body,

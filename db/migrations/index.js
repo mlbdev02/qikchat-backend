@@ -28,6 +28,7 @@ import { up as bubblePostExpiry } from './202612240027_bubble_post_expiry.js';
 import { up as userFriends } from './202612250028_user_friends.js';
 import { up as pushReliability } from './202612260029_push_reliability.js';
 import { up as bubbleCommentNotificationHistory } from './202612260031_bubble_comment_notification_history.js';
+import { up as bubbleActivityDigests } from './202612300032_bubble_activity_digests.js';
 
 // These are the pre-deployment schema steps, kept in order so the baseline can
 // build a fresh database and still skip steps already applied to local databases.
@@ -202,6 +203,11 @@ export const migrations = [
     version: '202612260031',
     name: 'bubble_comment_notification_history',
     up: bubbleCommentNotificationHistory,
+  },
+  {
+    version: '202612300032',
+    name: 'bubble_activity_digests',
+    up: bubbleActivityDigests,
   },
 ];
 
