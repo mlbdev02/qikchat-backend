@@ -172,7 +172,7 @@ export async function sendChatNotification(targets, event) {
   const body = showPreview && typeof event.messagePreview === 'string' && event.messagePreview
     ? event.messagePreview
     : roomType === 'group' ? 'New message' : 'Sent you a message'
-  const avatarUrl = showPreview && typeof event.senderAvatar === 'string' ? event.senderAvatar : ''
+  const avatarUrl = typeof event.senderAvatar === 'string' ? event.senderAvatar : ''
   const data = {
     type: 'message',
     chatId: event.chatId,
@@ -373,9 +373,10 @@ export async function sendNativeCallEndedNotification(targets, callEnded) {
 }
 
 export async function sendBubbleActivityNotification(targets, activity) {
+  const bubbleName = activity.bubbleName || 'Bubble'
   return sendNotification(targets, {
-    title: activity.bubbleName,
-    body: `${activity.authorName} shared a new activity.`,
+    title: bubbleName,
+    body: `You have new activities in ${bubbleName}.`,
     data: {
       type: 'bubble_activity',
       notificationId: activity.notificationId,
@@ -386,9 +387,11 @@ export async function sendBubbleActivityNotification(targets, activity) {
 }
 
 export async function sendBubbleMentionNotification(targets, activity) {
+  const bubbleName = activity.bubbleName || 'Bubble'
+  const authorName = activity.authorName || 'Someone'
   return sendNotification(targets, {
-    title: activity.bubbleName,
-    body: `${activity.authorName} mentioned you in a ${activity.context || 'post'}.`,
+    title: bubbleName,
+    body: `${authorName} mentioned you in a ${activity.context || 'post'} in ${bubbleName}.`,
     data: {
       type: 'bubble_mention',
       notificationId: activity.notificationId,
@@ -400,11 +403,13 @@ export async function sendBubbleMentionNotification(targets, activity) {
 }
 
 export async function sendBubbleCommentNotification(targets, activity) {
+  const bubbleName = activity.bubbleName || 'Bubble'
+  const authorName = activity.authorName || 'Someone'
   const body = activity.isReply
-    ? `${activity.authorName} replied to your comment.`
-    : `${activity.authorName} commented on your post.`
+    ? `${authorName} replied to your comment in ${bubbleName}.`
+    : `${authorName} commented on your post in ${bubbleName}.`
   return sendNotification(targets, {
-    title: activity.bubbleName,
+    title: bubbleName,
     body,
     data: {
       type: 'bubble_comment',
@@ -417,15 +422,17 @@ export async function sendBubbleCommentNotification(targets, activity) {
 }
 
 export async function sendBubbleLikeNotification(targets, activity) {
+  const bubbleName = activity.bubbleName || 'Bubble'
+  const newLikeCount = Math.max(1, Number(activity.likeCount) || 0)
   return sendNotification(targets, {
-    title: activity.bubbleName,
-    body: `${activity.authorName} liked your post. It now has ${activity.likeCount} likes.`,
+    title: bubbleName,
+    body: `You have ${newLikeCount} new ${newLikeCount === 1 ? 'like' : 'likes'} on your post in ${bubbleName}.`,
     data: {
       type: 'bubble_like',
       notificationId: activity.notificationId,
       bubbleId: activity.bubbleId,
       postId: activity.postId,
-      likeCount: activity.likeCount,
+      likeCount: newLikeCount,
     },
   })
 }

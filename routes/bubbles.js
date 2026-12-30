@@ -323,7 +323,7 @@ const notifyMentionedBubbleMembers = async (client, { text, authorId, bubbleId, 
       (recipient_id, type, actor_id, bubble_id, post_id, reply_id, title, body)
     SELECT recipient_id, 'bubble_mention', $2, $3, $4, $7, $5, $6
     FROM unnest($1::uuid[]) AS mention(recipient_id)
-    ON CONFLICT (recipient_id, type, post_id) DO UPDATE SET
+    ON CONFLICT DO UPDATE SET
       actor_id = EXCLUDED.actor_id,
       bubble_id = EXCLUDED.bubble_id,
       reply_id = EXCLUDED.reply_id,
@@ -392,7 +392,7 @@ const notifyCommentParticipants = async (client, {
       INSERT INTO user_notifications
         (recipient_id, type, actor_id, bubble_id, post_id, reply_id, title, body)
       VALUES ($1, 'bubble_comment', $2, $3, $4, $5, $6, $7)
-      ON CONFLICT (recipient_id, type, post_id) DO UPDATE SET
+      ON CONFLICT DO UPDATE SET
         actor_id = EXCLUDED.actor_id,
         bubble_id = EXCLUDED.bubble_id,
         reply_id = EXCLUDED.reply_id,
@@ -1271,7 +1271,7 @@ router.post('/api/bubbles/:bubbleId/reports/:reportId/warn', VerifToken, async (
     await client.query(`
       INSERT INTO user_notifications (recipient_id, type, actor_id, bubble_id, post_id, title, body)
       VALUES ($1, 'bubble_warning', $2, $3, $4, 'Bubble moderation warning', $5)
-      ON CONFLICT (recipient_id, type, post_id) DO UPDATE
+      ON CONFLICT DO UPDATE
       SET actor_id = EXCLUDED.actor_id, bubble_id = EXCLUDED.bubble_id,
           title = EXCLUDED.title, body = EXCLUDED.body, created_at = NOW(), read_at = NULL
     `, [
@@ -1836,7 +1836,7 @@ router.post('/api/posts', VerifToken, async (req, res) => {
               (recipient_id, type, actor_id, bubble_id, post_id, title, body)
               SELECT recipient_id, 'bubble_activity', $2, $3, $4, $5, $6
               FROM unnest($1::uuid[]) AS recipient_id
-              ON CONFLICT (recipient_id, type, post_id) DO UPDATE
+              ON CONFLICT DO UPDATE
               SET actor_id = EXCLUDED.actor_id,
                   bubble_id = EXCLUDED.bubble_id,
                   title = EXCLUDED.title,
@@ -2874,7 +2874,7 @@ router.post('/api/posts/:postId/reactions', VerifToken, async (req, res) => {
             INSERT INTO user_notifications
               (recipient_id, type, actor_id, bubble_id, post_id, title, body)
             VALUES ($1, 'bubble_like', $2, $3, $4, $5, $6)
-            ON CONFLICT (recipient_id, type, post_id) DO UPDATE SET
+            ON CONFLICT DO UPDATE SET
               actor_id = EXCLUDED.actor_id,
               title = EXCLUDED.title,
               body = EXCLUDED.body,
@@ -2890,6 +2890,25 @@ router.post('/api/posts/:postId/reactions', VerifToken, async (req, res) => {
             `liked your post. It now has ${likesCount} likes`,
           ]);
           if (notificationRows[0]) {
+            const { rows: newLikeCountRows } = await client.query(`
+              SELECT COUNT(*)::int + COALESCE((
+                SELECT CASE WHEN job.sent_at IS NULL THEN job.like_count ELSE 0 END
+                FROM user_notification_push_jobs job
+                WHERE job.notification_id = $2
+              ), 0) AS count
+              FROM bubble_post_reactions reaction
+              WHERE reaction.post_id = $1
+                AND reaction.created_at > COALESCE(
+                  (SELECT job.sent_at FROM user_notification_push_jobs job WHERE job.notification_id = $2),
+                  (SELECT job.created_at FROM user_notification_push_jobs job WHERE job.notification_id = $2),
+                  (SELECT milestone.created_at
+                   FROM bubble_post_like_milestones milestone
+                   WHERE milestone.post_id = $1 AND milestone.like_count < $3
+                   ORDER BY milestone.like_count DESC LIMIT 1),
+                  'epoch'::timestamptz
+                )
+            `, [req.params.postId, notificationRows[0].id, likesCount]);
+            const newLikeCount = Math.max(1, Number(newLikeCountRows[0]?.count) || 0);
             await client.query(`
               INSERT INTO user_notification_push_jobs
                 (notification_id, recipient_id, type, bubble_id, post_id, bubble_name, author_name, like_count)
@@ -2904,7 +2923,7 @@ router.post('/api/posts/:postId/reactions', VerifToken, async (req, res) => {
               req.params.postId,
               lockedPosts[0].bubble_name || 'Bubble',
               likerName,
-              likesCount,
+              newLikeCount,
             ]);
           }
         }
