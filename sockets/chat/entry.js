@@ -1860,14 +1860,29 @@ export default function RegisterSocket(server) {
       return { ok: true }
     }
 
-    const relayCallEvent = async (event, payload = {}) => {
-      if (!socket.userId || !payload.toUser || String(payload.toUser) === String(socket.userId)) return;
+    const relayCallEvent = async (event, payload = {}, acknowledge) => {
+      const respond = (result) => {
+        if (typeof acknowledge === 'function') acknowledge(result)
+      }
+      if (!socket.userId || !payload.toUser || String(payload.toUser) === String(socket.userId)) {
+        respond({ ok: false, code: 'invalid_call' })
+        return
+      }
       const callId = String(payload.callId || '');
       const chatId = String(payload.chatId || '');
-      if (!callId || !chatId) return;
+      if (!callId || !chatId) {
+        respond({ ok: false, code: 'invalid_call' })
+        return
+      }
       const recipient = String(payload.toUser);
-      if (await hasBlockedPair(socket.userId, recipient)) return;
-      if (payload.kind && !['audio', 'video'].includes(payload.kind)) return;
+      if (await hasBlockedPair(socket.userId, recipient)) {
+        respond({ ok: false, code: 'unavailable' })
+        return
+      }
+      if (payload.kind && !['audio', 'video'].includes(payload.kind)) {
+        respond({ ok: false, code: 'invalid_call' })
+        return
+      }
 
       if (event === 'call:invite') {
         const { rows: sharedChat } = await pool.query(
@@ -1878,7 +1893,10 @@ export default function RegisterSocket(server) {
             "AND recipient.user_id = $3 AND c.type = 'private'",
           [chatId, socket.userId, recipient],
         );
-        if (!sharedChat.length || !payload.offer?.sdp || payload.offer.type !== 'offer') return;
+        if (!sharedChat.length || !payload.offer?.sdp || payload.offer.type !== 'offer') {
+          respond({ ok: false, code: 'invalid_call' })
+          return
+        }
         const [existing, ownCall] = await Promise.all([
           redis.get(callKey(recipient)),
           redis.get(callKey(String(socket.userId))),
@@ -1887,6 +1905,7 @@ export default function RegisterSocket(server) {
           await emitToUserDevices(String(socket.userId), [socket.deviceId], 'call:busy', {
             callId, toUser: recipient, fromUser: recipient,
           });
+          respond({ ok: false, code: 'busy' })
           return;
         }
         const deviceMap = await getDeviceIdsForUsers([String(socket.userId), recipient]);
@@ -1922,11 +1941,13 @@ export default function RegisterSocket(server) {
           await emitToUserDevices(String(socket.userId), [socket.deviceId], 'call:busy', {
             callId, toUser: recipient, fromUser: recipient,
           });
+          respond({ ok: false, code: 'busy' })
           return;
         }
         await emitToUserDevices(recipient, recipientDeviceIds, 'call:invite', {
           ...callRecord, fromUser: String(socket.userId),
         });
+        respond({ ok: true })
         await sendCallPush(recipient, callRecord, recipientDeviceIds);
         if (await isUserOnline(recipient)) {
           await emitToUserDevices(String(socket.userId), inviterDeviceIds, 'call:ringing', {
@@ -1942,6 +1963,7 @@ export default function RegisterSocket(server) {
         if (event === 'call:accept' || event === 'call:answer') {
           await emitToUserDevices(String(socket.userId), [Number(socket.deviceId)], 'call:cancelled', { callId });
         }
+        respond({ ok: false, code: 'call_not_found' })
         return;
       }
       const call = JSON.parse(activeCall);
@@ -1949,30 +1971,45 @@ export default function RegisterSocket(server) {
         if (event === 'call:accept' || event === 'call:answer') {
           await emitToUserDevices(String(socket.userId), [Number(socket.deviceId)], 'call:cancelled', { callId });
         }
+        respond({ ok: false, code: 'call_mismatch' })
         return;
       }
       if (await redis.exists(callTerminalKey(callId))) {
         if (event === 'call:accept' || event === 'call:answer') {
           await emitToUserDevices(String(socket.userId), [Number(socket.deviceId)], 'call:cancelled', { callId });
         }
+        respond({ ok: false, code: 'call_ended' })
         return;
       }
       const callerSide = String(socket.userId) === String(call.fromUser);
       const recipientSide = String(socket.userId) === String(call.toUser);
-      if (!callerSide && !recipientSide) return;
-      if (String(payload.toUser) !== String(callerSide ? call.toUser : call.fromUser)) return;
+      if (!callerSide && !recipientSide) {
+        respond({ ok: false, code: 'invalid_call' })
+        return
+      }
+      if (String(payload.toUser) !== String(callerSide ? call.toUser : call.fromUser)) {
+        respond({ ok: false, code: 'invalid_call' })
+        return
+      }
       const deviceId = Number(socket.deviceId);
-      if (callerSide && deviceId !== Number(call.initiatorDeviceId)) return;
+      if (callerSide && deviceId !== Number(call.initiatorDeviceId)) {
+        respond({ ok: false, code: 'invalid_device' })
+        return
+      }
       if (recipientSide && !(call.recipientDeviceIds || []).map(Number).includes(deviceId)) {
         if (event === 'call:accept' || event === 'call:answer') {
           await emitToUserDevices(String(socket.userId), [deviceId], 'call:cancelled', { callId });
         }
+        respond({ ok: false, code: 'invalid_device' })
         return;
       }
 
       let acceptedDeviceId = Number(await redis.get(callAcceptedKey(callId))) || null;
       if (event === 'call:accept' || event === 'call:answer') {
-        if (!recipientSide) return;
+        if (!recipientSide) {
+          respond({ ok: false, code: 'invalid_call' })
+          return
+        }
         if (!acceptedDeviceId) {
           const claimed = await redis.set(callAcceptedKey(callId), String(deviceId), 'EX', 6 * 60 * 60, 'NX');
           acceptedDeviceId = claimed === 'OK'
@@ -1981,6 +2018,7 @@ export default function RegisterSocket(server) {
         }
         if (acceptedDeviceId !== deviceId) {
           await emitToUserDevices(String(socket.userId), [deviceId], 'call:accepted_elsewhere', { callId });
+          respond({ ok: false, code: 'accepted_elsewhere' })
           return;
         }
         call.acceptedRecipientDeviceId = deviceId;
@@ -1998,7 +2036,11 @@ export default function RegisterSocket(server) {
           redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
           return 1
         `, 4, callKey(String(call.fromUser)), callKey(String(call.toUser)), callTerminalKey(callId), callAcceptedKey(callId), callId, String(deviceId), JSON.stringify(call), 6 * 60 * 60));
-        if (!callUpdated) return;
+        if (!callUpdated) {
+          respond({ ok: false, code: 'call_ended' })
+          return
+        }
+        if (event === 'call:accept') respond({ ok: true })
         const firstAcceptedEvent = await redis.set(callAcceptedNoticeKey(callId), '1', 'EX', 6 * 60 * 60, 'NX') === 'OK';
         if (firstAcceptedEvent) {
           await emitToUserDevices(String(call.toUser), call.recipientDeviceIds, 'call:accepted_elsewhere', { callId }, deviceId);
@@ -2059,8 +2101,8 @@ export default function RegisterSocket(server) {
       });
     };
 
-    socket.on('call:invite', (payload) => void relayCallEvent('call:invite', payload));
-    socket.on('call:accept', (payload) => void relayCallEvent('call:accept', payload));
+    socket.on('call:invite', (payload, acknowledge) => void relayCallEvent('call:invite', payload, acknowledge));
+    socket.on('call:accept', (payload, acknowledge) => void relayCallEvent('call:accept', payload, acknowledge));
     socket.on('call:reject', (payload) => void relayCallEvent('call:reject', payload));
     socket.on('call:end', (payload) => void relayCallEvent('call:end', payload));
     socket.on('call:offer', (payload) => void relayCallEvent('call:offer', payload));
